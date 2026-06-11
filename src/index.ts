@@ -1,6 +1,6 @@
 import crypto from 'crypto'
 import esbuild from 'esbuild'
-import fs from 'fs'
+import fs from 'fs/promises'
 import path from 'path'
 import { JSDOM } from 'jsdom'
 import lodashTemplate from 'lodash/template'
@@ -13,11 +13,13 @@ export interface HtmlFileConfiguration {
     /** @param filename The name of the output HTML file (relative to the output directory) */
     filename: string,
     /** @param entryPoints The entry points to include in the HTML file. */
-    entryPoints: string[],
+    entryPoints?: string[],
     /** @param title The title of the HTML file. */
     title?: string,
     /** @param htmlTemplate A path to a custom HTML template to use. If not set, a default template will be used. */
     htmlTemplate?: string,
+    /** @param htmlFile Read a template from an HTML file on disk. */
+    htmlFile?: string,
     /** @param define A map of variables that will be available in the HTML file. */
     define?: Record<string, string>,
     /** @param scriptLoading How to load the generated script tags: blocking, defer, or module. Defaults to defer. */
@@ -40,8 +42,19 @@ export interface HtmlFileConfiguration {
         src: string,
         attrs?: { [key: string]: string }
     })[],
+    /** @param appendHead Extra tags to append to HTML head. */
+    appendHead?: string,
+    /** @param prependBody Extra tags to prepend to HTML body. */
+    prependBody?: string,
+    /** @param appendBody Extra tags to append to HTML body. */
+    appendBody?: string,
     hash?: boolean | string,
 }
+
+type AssetList = {[k: string]: {
+    dest: string
+    htmlFile: string
+}}
 
 const defaultHtmlTemplate = `
 <!DOCTYPE html>
@@ -73,6 +86,10 @@ function escapeRegExp(text: string): string {
     return text.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&')
 }
 
+function appendHtmlStr(el: HTMLElement, html: string, pre = false) {
+    const doc = new JSDOM(html).window.document
+    el[pre ? 'prepend': 'append'](...doc.head.children, ...doc.body.children)
+}
 
 export const htmlPlugin = (configuration: Configuration = { files: [], }): esbuild.Plugin => {
     configuration.files = configuration.files.map((htmlFileConfiguration: HtmlFileConfiguration) => {
@@ -81,21 +98,22 @@ export const htmlPlugin = (configuration: Configuration = { files: [], }): esbui
 
     let logInfo = false
 
-    function collectEntrypoints(htmlFileConfiguration: HtmlFileConfiguration, metafile?: esbuild.Metafile) {
+    function collectEntrypoints(build: esbuild.PluginBuild, htmlFileConfiguration: HtmlFileConfiguration, metafile?: esbuild.Metafile) {
         if (!metafile) {
             throw new Error('metafile is missing!')
         }
+        const initEntryPts = htmlFileConfiguration.entryPoints ?? build.initialOptions.entryPoints as string[]
         const entryPoints = Object.entries(metafile?.outputs || {}).filter(([, value]) => {
             if (!value.entryPoint) {
                 return false
             }
-            return htmlFileConfiguration.entryPoints.includes(value.entryPoint)
+            return initEntryPts.includes(value.entryPoint)
         }).map(outputData => {
             // Flatten the output, instead of returning an array, let's return an object that contains the path of the output file as path
             return { path: outputData[0], ...outputData[1] }
         })
-        if (entryPoints.length < htmlFileConfiguration.entryPoints.length) {
-            for (const htmlFileEntry of htmlFileConfiguration.entryPoints) {
+        if (entryPoints.length < initEntryPts.length) {
+            for (const htmlFileEntry of initEntryPts) {
                 if (!entryPoints.some(ep => ep.entryPoint === htmlFileEntry)) {
                     console.log('⚠️ for "%s", entrypoint "%s" was requested, but not found.', htmlFileConfiguration.filename, htmlFileEntry)
                 }
@@ -150,12 +168,10 @@ export const htmlPlugin = (configuration: Configuration = { files: [], }): esbui
         }
     }
 
-    async function renderTemplate({ htmlTemplate, define }: HtmlFileConfiguration) {
-        const customHtmlTemplate = (htmlTemplate && fs.existsSync(htmlTemplate)
-            ? await fs.promises.readFile(htmlTemplate)
-            : htmlTemplate || '').toString()
-
-        const template = customHtmlTemplate || defaultHtmlTemplate
+    async function renderTemplate({ htmlTemplate, htmlFile, define }: HtmlFileConfiguration) {
+        const template = htmlFile
+            ? await fs.readFile(htmlFile, {encoding: 'utf8'})
+            : htmlTemplate || defaultHtmlTemplate
 
         const compiledTemplateFn = lodashTemplate(template, { interpolate: /<%=([\s\S]+?)%>/g })
         return compiledTemplateFn({ define })
@@ -177,8 +193,9 @@ export const htmlPlugin = (configuration: Configuration = { files: [], }): esbui
         return `${publicPath}${slash}${relPath}`
     }
 
-    async function injectFiles(dom: JSDOM, assets: { path: string }[], outDir: string, publicPath: string | undefined, htmlFileConfiguration: HtmlFileConfiguration) {
+    async function injectFiles(dom: JSDOM, assets: { path: string }[], outDir: string, publicPath: string | undefined, htmlFileConfiguration: HtmlFileConfiguration, foundAssets: AssetList) {
         const document = dom.window.document
+        if(htmlFileConfiguration.appendBody) appendHtmlStr(document.body, htmlFileConfiguration.appendBody)
         for (const script of htmlFileConfiguration?.extraScripts || []) {
             const scriptTag = document.createElement('script')
             if (typeof script === 'string') {
@@ -230,7 +247,7 @@ export const htmlPlugin = (configuration: Configuration = { files: [], }): esbui
                 if (isInline()) {
                     if (logInfo) { console.log('Inlining script', filepath) }
                     // Read the content of the JavaScript file, then append to the script tag
-                    const scriptContent = await fs.promises.readFile(
+                    const scriptContent = await fs.readFile(
                         filepath,
                         'utf-8'
                     )
@@ -255,7 +272,7 @@ export const htmlPlugin = (configuration: Configuration = { files: [], }): esbui
                 // Check if the CSS should be inlined -> if so, use style tags instead of link tags.
                 if (isInline()) {
                     const styleTag = document.createElement('style')
-                    const styleContent = await fs.promises.readFile(
+                    const styleContent = await fs.readFile(
                         filepath,
                         'utf-8'
                     )
@@ -267,6 +284,8 @@ export const htmlPlugin = (configuration: Configuration = { files: [], }): esbui
                 }
 
                 const linkTag = document.createElement('link')
+                //@ts-expect-error Temp prop
+                linkTag._int = true
                 linkTag.setAttribute('rel', 'stylesheet')
                 linkTag.setAttribute('href', targetPath)
                 document.head.appendChild(linkTag)
@@ -274,13 +293,41 @@ export const htmlPlugin = (configuration: Configuration = { files: [], }): esbui
                 if (logInfo) { console.log(`Warning: found file ${targetPath}, but it was neither .js nor .css`) }
             }
         }
+        if(htmlFileConfiguration.appendHead) appendHtmlStr(document.head, htmlFileConfiguration.appendHead)
+        if(htmlFileConfiguration.prependBody) appendHtmlStr(document.body, htmlFileConfiguration.prependBody, true)
+
+        const htmlAtRoot = posixJoin(htmlFileConfiguration.filename).indexOf(path.sep) === -1
+
+        //Find & replace all source links
+        for(const el of document.querySelectorAll('img,object,link')) {
+            //@ts-expect-error Skip internal
+            if(el._int) continue
+
+            let srcProp = 'src'
+            switch(el.tagName) {
+            case 'OBJECT': srcProp = 'data'; break
+            case 'LINK': srcProp = 'href'
+            }
+            let src = el.getAttribute(srcProp)
+            if(!src || src.indexOf('://') !== -1) continue //Absolute URI
+            if(src.startsWith('/')) src = src.slice(1) //Relative to working dir
+            else src = path.join(htmlFileConfiguration.htmlFile ? //Relative to file dir
+                path.dirname(htmlFileConfiguration.htmlFile) : '', src)
+
+            let name = path.basename(src)
+            const dest = posixJoin(path.dirname(path.join(outDir, htmlFileConfiguration.filename)), name)
+            if(!htmlAtRoot) name = publicPath ? joinWithPublicPath(publicPath, name) : '/' + name
+            src = path.resolve(src)
+            el.setAttribute(srcProp, name)
+            foundAssets[src] = {dest, htmlFile: htmlFileConfiguration.filename}
+        }
     }
 
     return {
         name: 'esbuild-html-plugin',
         setup(build) {
             if (build.initialOptions.metafile === false) {
-                throw new Error('metafile is explictly disabled. @craftamap/esbuild-html-plugin needs this to be enabled.')
+                throw new Error('metafile is explicitly disabled. @craftamap/esbuild-html-plugin needs this to be enabled.')
             }
             // we need the metafile. If it's not set, we can set it to `true`
             build.initialOptions.metafile = true
@@ -288,17 +335,35 @@ export const htmlPlugin = (configuration: Configuration = { files: [], }): esbui
                 throw new Error('outdir must be set')
             }
 
+            //Add HTML files to watch list
+            let watched = false
+            build.onLoad({filter: /./}, () => {
+                if(!watched) {
+                    watched = true
+                    const watchFiles = []
+                    for(const f of configuration.files) if(f.htmlFile)
+                        watchFiles.push(path.resolve(f.htmlFile))
+                    return {watchFiles}
+                }
+            })
+
             build.onEnd(async result => {
                 const startTime = Date.now()
+                watched = false
+
                 if (build.initialOptions.logLevel == 'debug' || build.initialOptions.logLevel == 'info') {
                     logInfo = true
                 }
                 if (logInfo) { console.log() }
 
+                // Note: we can safely disable this rule here, as we already asserted this in setup.onStart
+                const outdir = build.initialOptions.outdir!
+                const publicPath = build.initialOptions.publicPath
+                const foundAssets: AssetList = {}
 
                 for (const htmlFileConfiguration of configuration.files) {
                     // First, search for outputs with the configured entryPoints
-                    const collectedEntrypoints = collectEntrypoints(htmlFileConfiguration, result.metafile)
+                    const collectedEntrypoints = collectEntrypoints(build, htmlFileConfiguration, result.metafile)
 
                     // All output files relevant for this html file
                     let collectedOutputFiles: (esbuild.Metafile['outputs'][string] & { path: string })[] = []
@@ -322,10 +387,6 @@ export const htmlPlugin = (configuration: Configuration = { files: [], }): esbui
 
                         collectedOutputFiles = [...collectedOutputFiles, ...relatedOutputFiles.values()]
                     }
-                    // Note: we can safely disable this rule here, as we already asserted this in setup.onStart
-                    const outdir = build.initialOptions.outdir!
-
-                    const publicPath = build.initialOptions.publicPath
 
                     const templatingResult = await renderTemplate(htmlFileConfiguration)
 
@@ -340,14 +401,19 @@ export const htmlPlugin = (configuration: Configuration = { files: [], }): esbui
 
                     if (htmlFileConfiguration.favicon) {
                         // Injects a favicon if present
-                        if (!fs.existsSync(htmlFileConfiguration.favicon)) {
-                            throw new Error('favicon specified but does not exist')
-                        }
                         const fileExt = path.extname(htmlFileConfiguration.favicon)
                         const faviconName = 'favicon' + fileExt
-                        await fs.promises.copyFile(htmlFileConfiguration.favicon, `${outdir}/${faviconName}`)
+                        try {
+                            await fs.copyFile(htmlFileConfiguration.favicon, `${outdir}/${faviconName}`)
+                        } catch(e) {
+                            if ((e as {code: string}).code === 'ENOENT')
+                                throw new Error('favicon specified but does not exist')
+                            throw e
+                        }
 
                         const linkTag = document.createElement('link')
+                        //@ts-expect-error Temp prop
+                        linkTag._int = true
                         linkTag.setAttribute('rel', 'icon')
 
                         let faviconPublicPath = `/${faviconName}`
@@ -358,17 +424,28 @@ export const htmlPlugin = (configuration: Configuration = { files: [], }): esbui
                         document.head.appendChild(linkTag)
                     }
 
-                    await injectFiles(dom, collectedOutputFiles, outdir, publicPath, htmlFileConfiguration)
+                    await injectFiles(dom, collectedOutputFiles, outdir, publicPath, htmlFileConfiguration, foundAssets)
 
                     const out = posixJoin(outdir, htmlFileConfiguration.filename)
-                    await fs.promises.mkdir(path.dirname(out), {
+                    await fs.mkdir(path.dirname(out), {
                         recursive: true,
                     })
-                    await fs.promises.writeFile(out, dom.serialize())
-                    const stat = await fs.promises.stat(out)
+                    await fs.writeFile(out, dom.serialize())
+                    const stat = await fs.stat(out)
                     if (logInfo) { console.log(`  ${out} - ${stat.size}`) }
                 }
-                if (logInfo) { console.log(`  HTML Plugin Done in ${Date.now() - startTime}ms`) }
+
+                //Write assets
+                for(const src in foundAssets) {
+                    const asset = foundAssets[src]
+                    try {
+                        await fs.copyFile(src, asset.dest)
+                    } catch(e) {
+                        throw new Error(`Could not include asset ${src} required by ${asset.htmlFile}`, {cause: e})
+                    }
+                }
+
+                if (logInfo) console.log(`  HTML Plugin Done in ${Date.now() - startTime}ms`)
             })
         }
     }
