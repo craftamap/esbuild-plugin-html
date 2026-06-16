@@ -6,6 +6,10 @@
     "type": "git",
     "url": "https://github.com/craftamap/esbuild-plugin-html"
   },
+  "homepage": "https://github.com/craftamap/esbuild-plugin-html#readme",
+  "bugs": {
+    "url": "https://github.com/craftamap/esbuild-plugin-html/issues"
+  },
   "scripts": {
     "build": "tsc",
     "lint": "eslint src/**",
